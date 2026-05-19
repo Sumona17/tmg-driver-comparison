@@ -1,0 +1,7 @@
+.env
+frontend-react/.env
+__pycache__/
+*.pyc
+.env.example
+gcm-diagnose.log
+*.log
