@@ -1,6 +1,6 @@
 import type { MvrComparisonResponse } from '../types'
 
-const DEFAULT_API_BASE_URL = 'http://localhost:8000'
+const DEFAULT_API_BASE_URL = '/api'
 
 function getApiBaseUrl() {
   const configuredUrl = import.meta.env.VITE_MVR_API_BASE_URL?.trim()
