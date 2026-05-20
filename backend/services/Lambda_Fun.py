@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import os
@@ -32,7 +33,11 @@ except ImportError:
 s3 = boto3.client("s3")
 
 RESULT_PREFIX = os.getenv("RESULT_PREFIX", "comparison-results/")
+INPUT_PREFIX = os.getenv("INPUT_PREFIX", "comparison-input-folder")
 RESULT_BUCKET = os.getenv("RESULT_BUCKET", "")
+UPLOAD_BUCKET = os.getenv("UPLOAD_BUCKET", RESULT_BUCKET)
+CORS_ALLOW_ORIGIN = os.getenv("CORS_ALLOW_ORIGIN", "*")
+ALLOWED_EXCEL_SUFFIXES = (".xlsx", ".xls")
 
 FIELD_ALIASES = {
     "full_name": [
@@ -82,7 +87,141 @@ FIELD_ALIASES = {
 }
 
 
+def build_api_headers():
+    return {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": CORS_ALLOW_ORIGIN,
+        "Access-Control-Allow-Methods": "OPTIONS,POST",
+        "Access-Control-Allow-Headers": "Content-Type",
+    }
+
+
+def api_response(status_code, payload):
+    return {
+        "statusCode": status_code,
+        "headers": build_api_headers(),
+        "body": json.dumps(payload),
+    }
+
+
+def is_api_gateway_event(event):
+    if not isinstance(event, dict):
+        return False
+
+    if "httpMethod" in event or "routeKey" in event:
+        return True
+
+    request_context = event.get("requestContext", {})
+
+    return isinstance(request_context, dict) and (
+        "http" in request_context or "stage" in request_context
+    )
+
+
+def get_request_method(event):
+    if "httpMethod" in event:
+        return str(event["httpMethod"]).upper()
+
+    request_context = event.get("requestContext", {})
+    http_context = request_context.get("http", {})
+    method = http_context.get("method", "")
+
+    return str(method).upper()
+
+
+def parse_api_request_body(event):
+    body = event.get("body")
+
+    if not body:
+        raise ValueError("Request body is empty.")
+
+    if event.get("isBase64Encoded"):
+        decoded_body = base64.b64decode(body)
+        return decoded_body.decode("utf-8")
+
+    if isinstance(body, str):
+        return body
+
+    return json.dumps(body)
+
+
+def extract_uploaded_file_from_api_event(event):
+    raw_body = parse_api_request_body(event)
+
+    try:
+        payload = json.loads(raw_body)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            "Request body must be valid JSON."
+        ) from exc
+
+    file_name = payload.get("file_name") or payload.get("fileName")
+    file_content_base64 = (
+        payload.get("file_content_base64")
+        or payload.get("fileContentBase64")
+    )
+
+    if not file_name or not file_content_base64:
+        raise ValueError(
+            "Request must include `file_name` and `file_content_base64`."
+        )
+
+    if not file_name.lower().endswith(ALLOWED_EXCEL_SUFFIXES):
+        raise ValueError(
+            "Upload an Excel file with a .xlsx or .xls extension."
+        )
+
+    try:
+        file_bytes = base64.b64decode(file_content_base64)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(
+            "Uploaded file content is not valid base64."
+        ) from exc
+
+    if not file_bytes:
+        raise ValueError("Uploaded file is empty.")
+
+    return file_name, file_bytes
+
+
+def handle_api_gateway_request(event):
+    method = get_request_method(event)
+
+    if method == "OPTIONS":
+        return api_response(200, {"message": "ok"})
+
+    if method != "POST":
+        return api_response(
+            405,
+            {"message": "Method not allowed."},
+        )
+
+    try:
+        file_name, file_bytes = extract_uploaded_file_from_api_event(
+            event
+        )
+        result = process_uploaded_file(
+            file_bytes=file_bytes,
+            source_name=file_name,
+        )
+    except ValueError as exc:
+        return api_response(400, {"message": str(exc)})
+    except Exception as exc:
+        return api_response(
+            500,
+            {
+                "message": "Unable to process the uploaded Excel file.",
+                "error": str(exc),
+            },
+        )
+
+    return api_response(200, result)
+
+
 def lambda_handler(event, context):
+    if is_api_gateway_event(event):
+        return handle_api_gateway_request(event)
+
     items = extract_s3_items(event)
     results = []
 
@@ -113,11 +252,125 @@ def extract_s3_items(event):
     return [(event["bucket"], event["key"])]
 
 
-def process_s3_file(bucket, key):
-    obj = s3.get_object(Bucket=bucket, Key=key)
-    file_bytes = obj["Body"].read()
+def build_source_object_key(source_name):
+    timestamp = datetime.now(timezone.utc).strftime(
+        "%Y%m%dT%H%M%SZ"
+    )
+    source_path = Path(source_name)
+    input_prefix = INPUT_PREFIX.strip("/")
+    source_file_name = (
+        f"{source_path.stem}_{timestamp}"
+        f"{source_path.suffix}"
+    )
 
-    df = read_uploaded_excel(file_bytes, key)
+    if input_prefix:
+        return f"{input_prefix}/{source_file_name}"
+
+    return source_file_name
+
+
+def get_excel_content_type(file_name):
+    if file_name.lower().endswith(".xls"):
+        return "application/vnd.ms-excel"
+
+    return (
+        "application/"
+        "vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+
+
+def store_source_file(file_bytes, source_name):
+    target_bucket = UPLOAD_BUCKET or RESULT_BUCKET
+
+    if not target_bucket:
+        return None, None
+
+    source_key = build_source_object_key(source_name)
+
+    s3.put_object(
+        Bucket=target_bucket,
+        Key=source_key,
+        Body=file_bytes,
+        ContentType=get_excel_content_type(source_name),
+    )
+
+    return target_bucket, source_key
+
+
+def build_storage_payload(
+    source_bucket,
+    source_key,
+    counts,
+    dropped_columns,
+    report_rows,
+):
+    return {
+        "source_bucket": source_bucket,
+        "source_key": source_key,
+        "counts": counts,
+        "dropped_columns": dropped_columns,
+        "report_rows": report_rows,
+    }
+
+
+def store_result_files(
+    target_bucket,
+    source_name,
+    excel_bytes,
+    storage_payload,
+):
+    if not target_bucket:
+        return None, None
+
+    timestamp = datetime.now(timezone.utc).strftime(
+        "%Y%m%dT%H%M%SZ"
+    )
+    result_prefix = RESULT_PREFIX.rstrip("/")
+    base_name = Path(source_name).stem
+    excel_key = (
+        f"{result_prefix}/"
+        f"{base_name}_{timestamp}_comparison_report.xlsx"
+    )
+    json_key = (
+        f"{result_prefix}/"
+        f"{base_name}_{timestamp}_comparison_report.json"
+    )
+
+    s3.put_object(
+        Bucket=target_bucket,
+        Key=excel_key,
+        Body=excel_bytes,
+        ContentType=get_excel_content_type(source_name),
+    )
+
+    s3.put_object(
+        Bucket=target_bucket,
+        Key=json_key,
+        Body=json.dumps(
+            storage_payload,
+            indent=2,
+        ).encode("utf-8"),
+        ContentType="application/json",
+    )
+
+    return excel_key, json_key
+
+
+def process_uploaded_file(
+    file_bytes,
+    source_name,
+    source_bucket=None,
+    source_key=None,
+    persist_source_file=True,
+    result_bucket=None,
+):
+    if persist_source_file and not source_key:
+        source_bucket, source_key = store_source_file(
+            file_bytes,
+            source_name,
+        )
+
+    df = read_uploaded_excel(file_bytes, source_name)
     df, dropped_columns = clean_uploaded_dataframe(df)
 
     if df.empty:
@@ -134,71 +387,66 @@ def process_s3_file(bucket, key):
     )
 
     report_df = build_report_dataframe(comparison_result)
+    report_rows = report_df.to_dict(orient="records")
     excel_bytes = build_excel_report(report_df)
-
-    timestamp = datetime.now(timezone.utc).strftime(
-        "%Y%m%dT%H%M%SZ"
-    )
-    base_name = Path(key).stem
-    target_bucket = RESULT_BUCKET or bucket
-    result_prefix = RESULT_PREFIX.rstrip("/")
-
-    excel_key = (
-        f"{result_prefix}/"
-        f"{base_name}_{timestamp}_comparison_report.xlsx"
-    )
-    json_key = (
-        f"{result_prefix}/"
-        f"{base_name}_{timestamp}_comparison_report.json"
-    )
-
-    s3.put_object(
-        Bucket=target_bucket,
-        Key=excel_key,
-        Body=excel_bytes,
-        ContentType=(
-            "application/"
-            "vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        ),
-    )
-
-    s3.put_object(
-        Bucket=target_bucket,
-        Key=json_key,
-        Body=json.dumps(
-            {
-                "source_bucket": bucket,
-                "source_key": key,
-                "counts": {
-                    "matched": len(
-                        comparison_result["matched_drivers"]
-                    ),
-                    "added": len(
-                        comparison_result["added_drivers"]
-                    ),
-                    "deleted": len(
-                        comparison_result["deleted_drivers"]
-                    ),
-                },
-                "dropped_columns": dropped_columns,
-                "report_rows": report_df.to_dict(
-                    orient="records"
-                ),
-            },
-            indent=2,
-        ).encode("utf-8"),
-        ContentType="application/json",
-    )
-
-    return {
-        "source_bucket": bucket,
-        "source_key": key,
-        "result_bucket": target_bucket,
-        "excel_key": excel_key,
-        "json_key": json_key,
+    counts = {
+        "renewal_rows": len(df),
         "matched": len(comparison_result["matched_drivers"]),
         "added": len(comparison_result["added_drivers"]),
         "deleted": len(comparison_result["deleted_drivers"]),
+    }
+    target_bucket = result_bucket or RESULT_BUCKET or source_bucket
+    storage_payload = build_storage_payload(
+        source_bucket,
+        source_key,
+        counts,
+        dropped_columns,
+        report_rows,
+    )
+    excel_key, json_key = store_result_files(
+        target_bucket,
+        source_name,
+        excel_bytes,
+        storage_payload,
+    )
+
+    return {
+        "source_file_name": Path(source_name).name,
+        "source_bucket": source_bucket,
+        "source_key": source_key,
+        "result_bucket": target_bucket,
+        "excel_key": excel_key,
+        "json_key": json_key,
+        "counts": counts,
+        "dropped_columns": dropped_columns,
+        "report_rows": report_rows,
+        "excel_file_name": (
+            f"{Path(source_name).stem}_comparison_report.xlsx"
+        ),
+        "excel_base64": base64.b64encode(excel_bytes).decode(
+            "utf-8"
+        ),
+    }
+
+
+def process_s3_file(bucket, key):
+    obj = s3.get_object(Bucket=bucket, Key=key)
+    file_bytes = obj["Body"].read()
+
+    result = process_uploaded_file(
+        file_bytes=file_bytes,
+        source_name=key,
+        source_bucket=bucket,
+        source_key=key,
+        persist_source_file=False,
+        result_bucket=RESULT_BUCKET or bucket,
+    )
+
+    return {
+        **result,
+        "matched": result["counts"]["matched"],
+        "added": result["counts"]["added"],
+        "deleted": result["counts"]["deleted"],
     }
 
 
@@ -516,6 +764,14 @@ def compare_driver_lists(previous_drivers, renewal_drivers):
 
 def build_report_dataframe(result):
     rows = []
+    columns = [
+        "Driver#",
+        "First Name",
+        "Last Name",
+        "License No.",
+        "State",
+        "Driver status",
+    ]
     status_mapping = [
         ("matched_drivers", "Existing"),
         ("added_drivers", "Added"),
@@ -526,7 +782,6 @@ def build_report_dataframe(result):
         for driver in result.get(result_key, []):
             rows.append(
                 {
-                    "Driver#": len(rows) + 1,
                     "First Name": driver.get("first_name", ""),
                     "Last Name": driver.get("last_name", ""),
                     "License No.": driver.get("license_no", ""),
@@ -535,7 +790,25 @@ def build_report_dataframe(result):
                 }
             )
 
-    return pd.DataFrame(rows)
+    sorted_rows = sorted(
+        rows,
+        key=lambda row: (
+            str(row["First Name"]).strip().lower(),
+            str(row["Last Name"]).strip().lower(),
+            str(row["Driver status"]).strip().lower(),
+            str(row["License No."]).strip().lower(),
+        ),
+    )
+
+    numbered_rows = [
+        {
+            "Driver#": index,
+            **row,
+        }
+        for index, row in enumerate(sorted_rows, start=1)
+    ]
+
+    return pd.DataFrame(numbered_rows, columns=columns)
 
 
 def build_excel_report(report_df):

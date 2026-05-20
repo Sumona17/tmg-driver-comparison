@@ -40,6 +40,10 @@ function MvrSummarizationView() {
   const canCompare = selectedFile !== null && !isProcessing
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+    console.log('[MVR] Native file input changed', {
+      fileName: event.target.files?.[0]?.name ?? null,
+      fileCount: event.target.files?.length ?? 0,
+    })
     chooseFile(event.target.files?.[0] ?? null)
     event.target.value = ''
   }
@@ -50,7 +54,9 @@ function MvrSummarizationView() {
         <p className="mvr-eyebrow">MVR Summarization</p>
         <h2 className="mvr-title">Driver Renewal Comparison</h2>
         <p className="mvr-description">
-          
+          Upload the renewal-driver Excel file and send it to the MVR
+          Lambda workflow for comparison against the mock Guidewire
+          previous-driver data.
         </p>
       </div>
 
@@ -118,8 +124,8 @@ function MvrSummarizationView() {
         </div>
 
         <p className="mvr-caption">
-          The backend compares the uploaded renewal-driver Excel against one
-          combined mock Guidewire previous-driver list.
+          The uploaded Excel is sent to the configured MVR API route, which
+          invokes Lambda and returns the comparison report.
         </p>
 
         {error ? (
@@ -143,7 +149,7 @@ function MvrSummarizationView() {
           <div>
             <h3>Processing comparison</h3>
             <p>
-              Reading the uploaded Excel, cleaning the driver rows, and
+              Uploading the Excel to Lambda, cleaning the driver rows, and
               comparing them with the mocked Guidewire driver list.
             </p>
           </div>

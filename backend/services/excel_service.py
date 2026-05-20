@@ -103,6 +103,14 @@ def dataframe_to_api_records(df):
 
 def build_report_dataframe(result):
     rows = []
+    columns = [
+        "Driver#",
+        "First Name",
+        "Last Name",
+        "License No.",
+        "State",
+        "Driver status",
+    ]
     status_mapping = [
         ("matched_drivers", "Existing"),
         ("added_drivers", "Added"),
@@ -113,7 +121,6 @@ def build_report_dataframe(result):
         for driver in result.get(result_key, []):
             rows.append(
                 {
-                    "Driver#": len(rows) + 1,
                     "First Name": driver.get("first_name", ""),
                     "Last Name": driver.get("last_name", ""),
                     "License No.": driver.get("license_no", ""),
@@ -122,7 +129,25 @@ def build_report_dataframe(result):
                 }
             )
 
-    return pd.DataFrame(rows)
+    sorted_rows = sorted(
+        rows,
+        key=lambda row: (
+            str(row["First Name"]).strip().lower(),
+            str(row["Last Name"]).strip().lower(),
+            str(row["Driver status"]).strip().lower(),
+            str(row["License No."]).strip().lower(),
+        ),
+    )
+
+    numbered_rows = [
+        {
+            "Driver#": index,
+            **row,
+        }
+        for index, row in enumerate(sorted_rows, start=1)
+    ]
+
+    return pd.DataFrame(numbered_rows, columns=columns)
 
 
 def build_excel_report(report_df):
